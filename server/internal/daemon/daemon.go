@@ -514,9 +514,10 @@ type Daemon struct {
 	cfg        Config
 	client     *Client
 	repoCache  repoCacheBackend
-	skillCache *SkillBundleCache
-	warmPool   *agent.WarmSessionPool
-	logger     *slog.Logger
+	skillCache    *SkillBundleCache
+	warmPool      *agent.WarmSessionPool
+	snowballGuard *sessionSnowballGuard
+	logger        *slog.Logger
 
 	// gitCALastErr is the last applyGitCACerts failure, so a persistent one
 	// (e.g. on Windows) is logged once rather than on every repo refresh.
@@ -905,6 +906,7 @@ func New(cfg Config, logger *slog.Logger) *Daemon {
 		repoCache:                   repoCache,
 		skillCache:                  NewSkillBundleCache(skillCacheRoot),
 		warmPool:                    agent.NewWarmSessionPoolFromEnv(logger),
+		snowballGuard:               newSessionSnowballGuardFromEnv(),
 		logger:                      logger,
 		terminalReports:             newTerminalReportStore(cfg),
 		terminalReportWakeup:        make(chan struct{}, 1),
@@ -9692,6 +9694,11 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	if resumeReachable {
 		gateCodexResumeToRolloutPresence(&task, &taskCtx, provider, env.CodexHome, taskLog)
 	}
+	if task.PriorSessionID != "" {
+		if gateResumeSnowballGuard(d.snowballGuard, &task, &taskCtx, d.warmPool, provider, taskLog) {
+			resumeReachable = false
+		}
+	}
 
 	// Build the runtime brief and inject it into the provider-specific
 	// instruction file when supported.
@@ -10379,6 +10386,9 @@ func (d *Daemon) runTask(ctx context.Context, task Task, provider string, slot i
 	// Convert agent usage map to task usage entries. Same conversion the live
 	// flush above uses, so both reports write the same rows.
 	usageEntries := taskUsageEntries(provider, result.Usage)
+	if d.snowballGuard != nil && result.SessionID != "" {
+		d.snowballGuard.RecordUsage(result.SessionID, usageEntries)
+	}
 
 	// MUL-5305: withhold a Codex session whose rollout never reached the per-issue
 	// store, for ANY terminal state — including `completed`, since a completed
